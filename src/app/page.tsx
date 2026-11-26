@@ -30,7 +30,7 @@ import {
   WifiOff,
   X
 } from 'lucide-react';
-import { offlineDb } from '@/lib/db/offline-db';
+import { offlineDb, type LocalSyncQueueItem } from '@/lib/db/offline-db';
 import {
   createOfflineSale,
   createOfflineReturn,
@@ -253,15 +253,19 @@ export default function Home() {
   const [returns, setReturns] = useState<ReturnRow[]>([]);
   const [loans, setLoans] = useState<Loan[]>([]);
   const [settings, setSettings] = useState(defaultSettings);
-  const [storageStatus, setStorageStatus] = useState('Checking offline installation?');
+  const [storageStatus, setStorageStatus] = useState('Checking offline installation…');
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const [syncState, setSyncState] = useState<SyncStatusState>(syncEngine.getState());
+  const [syncModalOpen, setSyncModalOpen] = useState(false);
+  const [queueItems, setQueueItems] = useState<LocalSyncQueueItem[]>([]);
   const [receipt, setReceipt] = useState<ReceiptRecord | null>(null);
   const [overviewPeriod, setOverviewPeriod] = useState<OverviewPeriod>('TODAY');
-  const [search, setSearch] = useState('');
+  const [productSearch, setProductSearch] = useState('');
+  const [reportSearch, setReportSearch] = useState('');
+  const [returnInvoiceQuery, setReturnInvoiceQuery] = useState('');
   const [productFilter, setProductFilter] = useState<'ALL' | 'ACTIVE' | 'INACTIVE' | 'LOW_STOCK' | 'OUT_OF_STOCK'>('ALL');
   const [reportStart, setReportStart] = useState(today());
   const [reportEnd, setReportEnd] = useState(today());
@@ -277,7 +281,9 @@ export default function Home() {
     purchase_cost: '',
     sale_price: '',
     minimum_stock: '10',
-    opening_stock: ''
+    opening_stock: '',
+    current_stock: '',
+    stock_reason: ''
   });
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [stockForm, setStockForm] = useState({
@@ -517,7 +523,8 @@ export default function Home() {
     try {
       const result = await action();
       setMessage(success);
-      await loadData();
+      await refreshFromOfflineDb();
+      void syncEngine.sync().then(() => refreshFromOfflineDb());
       return result;
     } catch (cause) {
       setError(errorText(cause));
@@ -610,7 +617,7 @@ export default function Home() {
 
   const activeProducts = products.filter((product) => product.active);
   const visibleProducts = products.filter((product) => {
-    const matchesSearch = `${product.name} ${product.unit}`.toLowerCase().includes(search.toLowerCase());
+    const matchesSearch = `${product.name} ${product.unit}`.toLowerCase().includes(productSearch.toLowerCase());
     if (!matchesSearch) return false;
     if (productFilter === 'ACTIVE') return product.active;
     if (productFilter === 'INACTIVE') return !product.active;
@@ -763,6 +770,8 @@ export default function Home() {
       if (!newProduct.name.trim() || !newProduct.unit.trim())
         throw new Error('Product name and selling unit are required.');
       const openingStock = quantity(newProduct.opening_stock || '0', true);
+      const targetStock = editingProduct ? quantity(newProduct.current_stock, true) : null;
+      const stockChanged = Boolean(editingProduct && targetStock !== null && targetStock !== editingProduct.stock);
 
       setBusy(true);
       await saveOfflineProduct({
@@ -776,7 +785,24 @@ export default function Home() {
         active: editingProduct?.active
       });
 
-      setMessage(editingProduct ? 'Product updated locally.' : 'Product saved with starting stock.');
+      if (editingProduct && stockChanged && targetStock !== null) {
+        await recordLocalAction('ADJUST_STOCK', {
+          productId: editingProduct.id,
+          type: 'PHYSICAL',
+          quantity: null,
+          physicalCount: targetStock,
+          reason: newProduct.stock_reason.trim() || 'Manual stock correction',
+          date: today()
+        });
+      }
+
+      setMessage(
+        editingProduct
+          ? stockChanged
+            ? 'Product and current stock updated locally.'
+            : 'Product updated locally.'
+          : 'Product saved with starting stock.'
+      );
       setEditingProduct(null);
       setNewProduct({
         name: '',
@@ -784,7 +810,9 @@ export default function Home() {
         purchase_cost: '',
         sale_price: '',
         minimum_stock: '10',
-        opening_stock: ''
+        opening_stock: '',
+        current_stock: '',
+        stock_reason: ''
       });
       await refreshFromOfflineDb();
       setBusy(false);
@@ -801,10 +829,12 @@ export default function Home() {
     setNewProduct({
       name: product.name,
       unit: product.unit,
-      purchase_cost: product.stock > 0 || Number.isInteger(product.purchase_cost) ? String(product.purchase_cost) : '',
+      purchase_cost: String(product.purchase_cost),
       sale_price: String(product.sale_price),
       minimum_stock: String(product.minimum_stock),
-      opening_stock: ''
+      opening_stock: '',
+      current_stock: String(product.stock),
+      stock_reason: ''
     });
     setError('');
     setMessage('');
@@ -990,7 +1020,6 @@ export default function Home() {
 
   async function adjustStock(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!supabase) return;
     try {
       if (!adjustForm.productId) throw new Error('Choose a product.');
       if (!adjustForm.reason.trim()) throw new Error('Enter a reason for the stock adjustment.');
@@ -1087,7 +1116,6 @@ export default function Home() {
 
   async function createLoan(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!supabase) return;
     const result = await runAction(async () => {
       await recordLocalAction('CREATE_LOAN', { ...loanForm, amount: amount(loanForm.amount) });
     }, 'Money record saved.');
@@ -1097,7 +1125,6 @@ export default function Home() {
 
   async function settleLoan(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!supabase) return;
     const result = await runAction(async () => {
       await recordLocalAction('SETTLE_LOAN', { ...settlement, amount: amount(settlement.amount) });
     }, 'Repayment saved and balance updated.');
@@ -1167,7 +1194,7 @@ export default function Home() {
   function exportReport() {
     if (reportStart > reportEnd) return;
     const saleRows = reportSales.map((sale) => {
-      const saleReturns = reportReturns.filter((r) => r.sale_id === sale.id);
+      const saleReturns = returns.filter((r) => r.sale_id === sale.id);
       const saleRefunds = saleReturns.reduce((sum, r) => sum + r.refund_amount, 0);
       const billTotal = Number(sale.total ?? sale.net_total);
       const netBill = Math.max(0, billTotal - saleRefunds);
@@ -1199,7 +1226,7 @@ export default function Home() {
 
     const rows = [
       ['SALES INVOICES', `Period: ${reportStart} to ${reportEnd}`],
-      ['Invoice', 'Date', 'Items Count', 'Original Total (Rs.)', 'Refunds (Rs.)', 'Net Bill (Rs.)', 'Gross Profit (Rs.)', 'Status'],
+      ['Invoice', 'Date', 'Items Count', 'Original Total (Rs.)', 'Refunds (Rs.)', 'Net Bill (Rs.)', 'Net Profit (Rs.)', 'Status'],
       ...saleRows,
       [],
       ['CUSTOMER RETURNS', `Period: ${reportStart} to ${reportEnd}`],
@@ -1344,21 +1371,52 @@ export default function Home() {
           </div>
           <div className="top-actions">
             {/* Real-time Sync Status Indicator */}
-            {syncState.lastError ? (<span className="sync-badge pending" title={syncState.lastError}><AlertTriangle size={13} /> Sync needs attention</span>) : syncState.isSyncing ? (
+            {syncState.lastError ? (
+              <button
+                type="button"
+                className="sync-badge pending"
+                style={{ cursor: 'pointer', border: 'none' }}
+                title={`${syncState.lastError} — Click to inspect queue`}
+                onClick={async () => {
+                  setQueueItems(await syncEngine.getQueueItems());
+                  setSyncModalOpen(true);
+                }}
+              >
+                <AlertTriangle size={13} /> Sync needs attention
+              </button>
+            ) : syncState.isSyncing ? (
               <span className="sync-badge syncing" title="Syncing transactions with cloud database">
                 <RefreshCw className="spin" size={13} /> Syncing ({syncState.pendingCount} pending)
               </span>
             ) : !syncState.isOnline ? (
-              <span className="sync-badge offline" title="Working offline. All transactions are saved locally on this PC.">
+              <button
+                type="button"
+                className="sync-badge offline"
+                style={{ cursor: 'pointer', border: 'none' }}
+                title="Working offline. All transactions are saved locally on this PC."
+                onClick={async () => {
+                  setQueueItems(await syncEngine.getQueueItems());
+                  setSyncModalOpen(true);
+                }}
+              >
                 <WifiOff size={13} /> Offline · {syncState.pendingCount > 0 ? `${syncState.pendingCount} pending sync` : 'Working locally'}
-              </span>
+              </button>
             ) : syncState.pendingCount > 0 ? (
-              <span className="sync-badge pending" title="Online. Transactions queued for cloud sync.">
+              <button
+                type="button"
+                className="sync-badge pending"
+                style={{ cursor: 'pointer', border: 'none' }}
+                title="Online. Transactions queued for cloud sync. Click to inspect."
+                onClick={async () => {
+                  setQueueItems(await syncEngine.getQueueItems());
+                  setSyncModalOpen(true);
+                }}
+              >
                 <Clock size={13} /> Online · {syncState.pendingCount} pending sync
-              </span>
+              </button>
             ) : (
-              <span className="sync-badge online" title="All transactions synchronized with cloud">
-                <CheckCircle2 size={13} /> Online · All data synced
+              <span className="sync-badge online" title={syncState.lastSyncTime ? `Last synced at ${syncState.lastSyncTime}` : 'All transactions synchronized with cloud'}>
+                <CheckCircle2 size={13} /> Online · {syncState.lastSyncTime ? `Synced ${syncState.lastSyncTime}` : 'All data synced'}
               </span>
             )}
 
@@ -1892,14 +1950,14 @@ export default function Home() {
                       <Search size={14} />
                       <input
                         placeholder="Search product name or unit..."
-                        value={search}
-                        onChange={(event) => setSearch(event.target.value)}
+                        value={productSearch}
+                        onChange={(event) => setProductSearch(event.target.value)}
                       />
-                      {search && (
+                      {productSearch && (
                         <button
                           type="button"
                           className="table-search-clear"
-                          onClick={() => setSearch('')}
+                          onClick={() => setProductSearch('')}
                           title="Clear search"
                         >
                           <X size={13} />
@@ -1994,7 +2052,9 @@ export default function Home() {
                             purchase_cost: '',
                             sale_price: '',
                             minimum_stock: '10',
-                            opening_stock: ''
+                            opening_stock: '',
+                            current_stock: '',
+                            stock_reason: ''
                           });
                         }}
                       >
@@ -2073,15 +2133,28 @@ export default function Home() {
                         />
                       </Field>
                     ) : (
-                      <Field label="Current stock">
-                        <input
-                          type="text"
-                          readOnly
-                          disabled
-                          value={`${formatQuantity(editingProduct.stock)} ${editingProduct.unit}`}
-                          style={{ background: 'rgba(0,0,0,0.03)', cursor: 'not-allowed' }}
-                        />
-                      </Field>
+                      <>
+                        <Field label={`Current stock (${editingProduct.unit})`}>
+                          <input
+                            type="number"
+                            min="0"
+                            step="1"
+                            required
+                            value={newProduct.current_stock}
+                            onChange={(event) => setNewProduct({ ...newProduct, current_stock: event.target.value })}
+                          />
+                        </Field>
+                        {newProduct.current_stock !== '' && Number(newProduct.current_stock) !== editingProduct.stock && (
+                          <Field label="Stock correction reason">
+                            <input
+                              type="text"
+                              placeholder="Manual stock correction"
+                              value={newProduct.stock_reason}
+                              onChange={(event) => setNewProduct({ ...newProduct, stock_reason: event.target.value })}
+                            />
+                          </Field>
+                        )}
+                      </>
                     )}
                     <button
                       className="button primary"
@@ -2111,22 +2184,49 @@ export default function Home() {
                 <SectionHead title="Record a return" eyebrow="CUSTOMER REFUND" />
                 <form onSubmit={createReturn} className="form-stack">
                   <Field label="Select invoice to return">
-                    <select
-                      value={returnSaleId}
-                      onChange={(event) => {
-                        const newId = event.target.value;
-                        setReturnSaleId(newId);
-                        setReturnCart([{ productId: '', quantity: '1' }]);
-                      }}
-                      required
-                    >
-                      <option value="">Choose original sales invoice...</option>
-                      {returnSales.map((sale) => (
-                        <option key={sale.id} value={sale.id}>
-                          {sale.invoice_number} · {sale.sale_date} · {sale.customer_name ? `${sale.customer_name} · ` : ''}{formatMoney(sale.total ?? sale.net_total)}
-                        </option>
-                      ))}
-                    </select>
+                    <div style={{ display: 'grid', gap: '8px' }}>
+                      <div className="table-search-box" style={{ maxWidth: '360px' }}>
+                        <Search size={14} />
+                        <input
+                          type="text"
+                          placeholder="Filter by invoice #, customer name, or mobile..."
+                          value={returnInvoiceQuery}
+                          onChange={(e) => setReturnInvoiceQuery(e.target.value)}
+                        />
+                        {returnInvoiceQuery && (
+                          <button
+                            type="button"
+                            className="table-search-clear"
+                            onClick={() => setReturnInvoiceQuery('')}
+                            title="Clear search"
+                          >
+                            <X size={13} />
+                          </button>
+                        )}
+                      </div>
+                      <select
+                        value={returnSaleId}
+                        onChange={(event) => {
+                          const newId = event.target.value;
+                          setReturnSaleId(newId);
+                          setReturnCart([{ productId: '', quantity: '1' }]);
+                        }}
+                        required
+                      >
+                        <option value="">Choose original sales invoice...</option>
+                        {returnSales
+                          .filter((sale) => {
+                            const q = returnInvoiceQuery.trim().toLowerCase();
+                            if (!q) return true;
+                            return `${sale.invoice_number} ${sale.customer_name || ''} ${sale.customer_phone || ''} ${sale.sale_date}`.toLowerCase().includes(q);
+                          })
+                          .map((sale) => (
+                            <option key={sale.id} value={sale.id}>
+                              {sale.invoice_number} · {sale.sale_date} · {sale.customer_name ? `${sale.customer_name} · ` : ''}{formatMoney(sale.total ?? sale.net_total)}
+                            </option>
+                          ))}
+                      </select>
+                    </div>
                   </Field>
 
                   {selectedReturnSale ? (
@@ -2137,28 +2237,28 @@ export default function Home() {
                           flexWrap: 'wrap',
                           gap: '16px',
                           padding: '12px 16px',
-                          background: 'rgba(255, 255, 255, 0.03)',
+                          background: '#f8faf7',
                           borderRadius: '8px',
-                          border: '1px solid var(--border, rgba(255, 255, 255, 0.08))',
+                          border: '1px solid var(--line)',
                           fontSize: '0.88rem'
                         }}
                       >
                         <div>
-                          <span style={{ color: 'var(--text-muted, #a1a1aa)', marginRight: '6px' }}>Invoice:</span>
+                          <span style={{ color: 'var(--muted)', marginRight: '6px' }}>Invoice:</span>
                           <b>{selectedReturnSale.invoice_number}</b>
                         </div>
                         <div>
-                          <span style={{ color: 'var(--text-muted, #a1a1aa)', marginRight: '6px' }}>Date:</span>
+                          <span style={{ color: 'var(--muted)', marginRight: '6px' }}>Date:</span>
                           <b>{selectedReturnSale.sale_date}</b>
                         </div>
                         {selectedReturnSale.customer_name && (
                           <div>
-                            <span style={{ color: 'var(--text-muted, #a1a1aa)', marginRight: '6px' }}>Customer:</span>
+                            <span style={{ color: 'var(--muted)', marginRight: '6px' }}>Customer:</span>
                             <b>{selectedReturnSale.customer_name} {selectedReturnSale.customer_phone ? `(${selectedReturnSale.customer_phone})` : ''}</b>
                           </div>
                         )}
                         <div>
-                          <span style={{ color: 'var(--text-muted, #a1a1aa)', marginRight: '6px' }}>Original Bill:</span>
+                          <span style={{ color: 'var(--muted)', marginRight: '6px' }}>Original Bill:</span>
                           <b>{formatMoney(selectedReturnSale.total ?? selectedReturnSale.net_total)}</b>
                         </div>
                       </div>
@@ -2279,8 +2379,8 @@ export default function Home() {
                                     readOnly
                                     className="pos-price-input"
                                     style={{
-                                      background: 'rgba(255, 255, 255, 0.05)',
-                                      color: 'var(--text-muted, #a1a1aa)',
+                                      background: '#f4f5f1',
+                                      color: 'var(--muted)',
                                       cursor: 'not-allowed'
                                     }}
                                     value={invItem ? invItem.unit_price.toFixed(2) : '—'}
@@ -2361,8 +2461,8 @@ export default function Home() {
                       <div className="form-row">
                         <Field label="Returned goods condition">
                             <select value={returnRestock ? 'SALEABLE' : 'DAMAGED'} onChange={e => setReturnRestock(e.target.value === 'SALEABLE')}>
-                              <option value="SALEABLE">Saleable ? add back to stock</option>
-                              <option value="DAMAGED">Damaged ? do not restock</option>
+                              <option value="SALEABLE">Saleable — add back to stock</option>
+                              <option value="DAMAGED">Damaged — do not restock</option>
                             </select>
                           </Field>
                           <Field label="Return date">
@@ -2393,10 +2493,10 @@ export default function Home() {
                       style={{
                         padding: '32px 20px',
                         textAlign: 'center',
-                        background: 'rgba(255, 255, 255, 0.02)',
+                        background: '#f8faf7',
                         borderRadius: '12px',
-                        border: '1px dashed var(--border, rgba(255, 255, 255, 0.1))',
-                        color: 'var(--text-muted, #a1a1aa)'
+                        border: '1px dashed var(--line)',
+                        color: 'var(--muted)'
                       }}
                     >
                       <p style={{ margin: 0, fontSize: '0.95rem' }}>
@@ -2704,15 +2804,15 @@ export default function Home() {
                       <Search size={15} />
                       <input
                         placeholder="Filter bill no."
-                        value={search}
-                        onChange={(event) => setSearch(event.target.value)}
+                        value={reportSearch}
+                        onChange={(event) => setReportSearch(event.target.value)}
                       />
                     </label>
                   }
                 />
                 <SalesTable
                   sales={reportSales.filter((sale) =>
-                    sale.invoice_number.toLowerCase().includes(search.toLowerCase())
+                    sale.invoice_number.toLowerCase().includes(reportSearch.toLowerCase())
                   )}
                   returns={returns}
                   onPrint={(sale) => setReceipt(saleReceipt(sale))}
@@ -2855,7 +2955,7 @@ export default function Home() {
                       await refreshFromOfflineDb();
                       setMessage('Local records synchronized with cloud.');
                     } catch (e) {
-                      setError(`Storage purge error: ${errorText(e)}`);
+                      setError(`Sync error: ${errorText(e)}`);
                     } finally {
                       setBusy(false);
                     }
@@ -2902,6 +3002,93 @@ export default function Home() {
             settings={settings}
             onClose={() => setReceipt(null)}
           />
+        )}
+        {syncModalOpen && (
+          <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="Sync queue">
+            <div className="modal-dialog" style={{ maxWidth: '640px', width: '92vw' }}>
+              <div className="modal-header">
+                <h3>Cloud Sync Queue ({queueItems.length})</h3>
+                <button
+                  type="button"
+                  className="icon-button"
+                  onClick={() => setSyncModalOpen(false)}
+                  title="Close"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+              <div className="modal-body form-stack" style={{ maxHeight: '65vh', overflowY: 'auto' }}>
+                {queueItems.length === 0 ? (
+                  <p className="muted" style={{ margin: 0 }}>All local operations are synced with Supabase.</p>
+                ) : (
+                  queueItems.map((item) => (
+                    <div
+                      key={item.id}
+                      style={{
+                        padding: '12px',
+                        border: '1px solid var(--line)',
+                        borderRadius: '6px',
+                        background: '#f8faf7',
+                        display: 'grid',
+                        gap: '6px'
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                        <b>{item.operation_type.replaceAll('_', ' ')}</b>
+                        <span className={`pill ${item.status === 'CONFLICT' || item.status === 'FAILED' ? 'pill-rust' : 'pill-gold'}`}>
+                          {item.status}
+                        </span>
+                      </div>
+                      <small style={{ color: 'var(--muted)' }}>
+                        Created: {new Date(item.created_at).toLocaleString()} · Attempts: {item.attempt_count}
+                      </small>
+                      {item.last_error && (
+                        <div style={{ color: 'var(--rust)', fontSize: '12px', fontWeight: 600 }}>
+                          {item.last_error}
+                        </div>
+                      )}
+                      <div style={{ display: 'flex', gap: '8px', marginTop: '4px' }}>
+                        <button
+                          type="button"
+                          className="button secondary compact-btn"
+                          disabled={syncState.isSyncing}
+                          onClick={async () => {
+                            await syncEngine.retryQueueItem(item.id);
+                            await refreshFromOfflineDb();
+                            setQueueItems(await syncEngine.getQueueItems());
+                          }}
+                        >
+                          <RefreshCw size={12} /> Retry
+                        </button>
+                        <button
+                          type="button"
+                          className="button secondary compact-btn"
+                          style={{ color: 'var(--rust)' }}
+                          disabled={syncState.isSyncing}
+                          onClick={async () => {
+                            await syncEngine.discardQueueItem(item.id);
+                            await refreshFromOfflineDb();
+                            setQueueItems(await syncEngine.getQueueItems());
+                          }}
+                        >
+                          <X size={12} /> Discard & Refresh Cloud
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+              <div className="modal-footer">
+                <button
+                  type="button"
+                  className="button secondary"
+                  onClick={() => setSyncModalOpen(false)}
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+          </div>
         )}
         {quickStockProduct && (
           <div className="modal-overlay" role="dialog" aria-modal="true">

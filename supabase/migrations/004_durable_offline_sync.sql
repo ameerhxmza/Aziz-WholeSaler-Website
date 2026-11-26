@@ -382,7 +382,10 @@ begin
     if v_restock then
     -- Restore stock atomically
     update public.products
-    set average_cost = round((current_stock*average_cost + v_qty*v_sale_item.unit_cost_snapshot)/(current_stock+v_qty),6), current_stock = current_stock + v_qty, updated_at = now()
+    set average_cost = round((current_stock*average_cost + v_qty*v_sale_item.unit_cost_snapshot)/(current_stock+v_qty),6),
+        purchase_cost = round((current_stock*average_cost + v_qty*v_sale_item.unit_cost_snapshot)/(current_stock+v_qty),6),
+        current_stock = current_stock + v_qty,
+        updated_at = now()
     where id = v_product.id;
 
     -- Immutable inventory movement

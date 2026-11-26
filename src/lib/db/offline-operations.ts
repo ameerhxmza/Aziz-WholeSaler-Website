@@ -402,11 +402,11 @@ export async function recordOfflineStock(params: {
           ? averageCost(currentStock, currentAvg, params.quantity, params.purchaseCost)
           : params.purchaseCost;
 
-      // Update product stock and costs
+      // Update product stock and costs (keep purchase_cost aligned with weighted average like Supabase add_stock)
       await offlineDb.products.update(product.id, {
         current_stock: newStock,
         average_cost: newAverage,
-        purchase_cost: params.purchaseCost,
+        purchase_cost: newAverage,
         updated_at: new Date().toISOString()
       });
 

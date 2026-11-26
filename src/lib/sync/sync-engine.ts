@@ -104,6 +104,22 @@ export class SyncEngine {
     this.pendingCount = await offlineDb.sync_queue.filter(q => q.status !== 'SYNCED').count();
     this.notify(); return this.pendingCount;
   }
+  async getQueueItems() {
+    const items = await offlineDb.sync_queue.filter(q => q.status !== 'SYNCED').toArray();
+    return items.sort((a, b) => (a.sequence ?? 0) - (b.sequence ?? 0) || a.created_at.localeCompare(b.created_at));
+  }
+  async retryQueueItem(id: string) {
+    await offlineDb.sync_queue.update(id, { status: 'PENDING', last_error: null });
+    this.lastError = null;
+    await this.updatePendingCount();
+    await this.sync();
+  }
+  async discardQueueItem(id: string) {
+    await offlineDb.sync_queue.delete(id);
+    this.lastError = null;
+    await this.updatePendingCount();
+    await this.sync();
+  }
   async checkActualConnection() {
     const client = this.clientFactory();
     if (!client || (typeof navigator !== 'undefined' && navigator.onLine === false)) return false;
