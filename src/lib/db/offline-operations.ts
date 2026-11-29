@@ -522,18 +522,13 @@ export async function saveOfflineProduct(params: {
       if (params.id && !existing) throw new Error('Product not found.');
       if (existing) {
         if (openingStock) throw new Error('Use Add stock to change existing stock.');
-        if (existing.unit !== params.unit.trim()) throw new Error('Create a separate product to change its unit.');
         if ((await offlineDb.products.toArray()).some(p => p.id !== existing.id && p.name.trim().toLowerCase() === normalizedName)) throw new Error('Product name already exists.');
-        if (existing.current_stock === 0 && purchaseCost !== existing.average_cost) amount(purchaseCost, 'Buying price');
-        if (existing.name === params.name.trim() && existing.unit === params.unit.trim() && existing.sale_price === salePrice && existing.minimum_stock === minimumStock && existing.active === (params.active ?? existing.active) && (existing.current_stock > 0 || existing.average_cost === purchaseCost)) return existing;
-        // Update metadata without changing inventory quantities.
+        if (purchaseCost !== existing.average_cost) amount(purchaseCost, 'Buying price');
+        if (existing.name === params.name.trim() && existing.unit === params.unit.trim() && existing.sale_price === salePrice && existing.minimum_stock === minimumStock && existing.active === (params.active ?? existing.active) && existing.average_cost === purchaseCost) return existing;
+        // Update product metadata (including unit and buying rate when edited).
         const currentStock = Number(existing.current_stock || 0);
-        const currentAvg = Number(existing.average_cost ?? existing.purchase_cost ?? 0);
         const newStock = currentStock + openingStock;
-        const newAverage =
-          newStock > 0 && openingStock > 0
-            ? averageCost(currentStock, currentAvg, openingStock, purchaseCost)
-            : (currentStock === 0 ? purchaseCost : existing.average_cost);
+        const newAverage = purchaseCost !== existing.average_cost ? purchaseCost : existing.average_cost;
 
         product = {
           ...existing,

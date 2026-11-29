@@ -544,6 +544,62 @@ begin
 end $$;
 
 
+create or replace function public.update_product(
+  p_product_id uuid,
+  p_name text,
+  p_unit text,
+  p_purchase_cost numeric,
+  p_sale_price numeric,
+  p_minimum_stock numeric,
+  p_active boolean,
+  p_sku text default null
+)
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+  v_owner uuid := auth.uid();
+  v_product public.products%rowtype;
+begin
+  if v_owner is null or not public.is_shop_admin() then
+    raise exception 'Sign in as the shop administrator before editing products.';
+  end if;
+  select * into v_product from public.products where id = p_product_id and owner_id = v_owner for update;
+  if not found then raise exception 'Product not found.'; end if;
+
+  if length(trim(coalesce(p_name,''))) not between 1 and 160 or length(trim(coalesce(p_unit,''))) not between 1 and 40 then
+    raise exception 'Enter a product name and selling unit.';
+  end if;
+  if p_purchase_cost < 0 or p_purchase_cost > 1000000000 then
+    raise exception 'Buying rate must be between 0 and 1,000,000,000.';
+  end if;
+  if p_sale_price < 0 or p_sale_price > 1000000000 or p_sale_price <> round(p_sale_price, 2) then
+    raise exception 'Selling rate must have at most 2 decimals.';
+  end if;
+  if p_minimum_stock < 0 or p_minimum_stock > 1000000 or p_minimum_stock <> round(p_minimum_stock, 3) then
+    raise exception 'Minimum stock must have at most 3 decimals.';
+  end if;
+
+  update public.products
+  set
+    name = trim(p_name),
+    sku = nullif(trim(coalesce(p_sku, sku)), ''),
+    unit = trim(p_unit),
+    average_cost = p_purchase_cost,
+    purchase_cost = p_purchase_cost,
+    default_sale_price = p_sale_price,
+    sale_price = p_sale_price,
+    low_stock_threshold = p_minimum_stock,
+    minimum_stock = p_minimum_stock,
+    is_active = p_active,
+    active = p_active,
+    updated_at = now()
+  where id = p_product_id;
+
+  insert into public.audit_log(owner_id, action, entity_type, entity_id, details)
+  values(v_owner, 'PRODUCT_UPDATED', 'PRODUCT', p_product_id::text, format('Updated product %s', trim(p_name)));
+
+  return jsonb_build_object('id', p_product_id);
+end $$;
+
 create or replace function public.sync_shop_operation(p_operation_id uuid, p_type text, p_payload jsonb)
 returns jsonb language plpgsql security definer set search_path=public,pg_temp as $$
 declare v_owner uuid:=auth.uid(); v_existing public.sync_operations%rowtype; v_result jsonb; v_product public.products%rowtype; v_item jsonb; v_number numeric; v_key text;
@@ -577,7 +633,6 @@ begin
    select * into v_product from public.products where id=(p_payload->>'id')::uuid and owner_id=v_owner for update;
    if not found then raise exception 'Product no longer exists.'; end if;
    if p_payload ? 'expected' and jsonb_build_object('name',v_product.name,'unit',v_product.unit,'sale_price',v_product.sale_price,'minimum_stock',v_product.minimum_stock,'active',v_product.active) <> p_payload->'expected' then raise exception 'CONFLICT: Product was edited on another device. Review both versions.'; end if;
-   if v_product.unit<>p_payload->>'unit' then raise exception 'Product unit cannot change.'; end if;
    if exists(select 1 from public.products where owner_id=v_owner and id<>v_product.id and lower(trim(name))=lower(trim(p_payload->>'name'))) then raise exception 'Product name already exists.'; end if;
    v_result:=public.update_product(v_product.id,p_payload->>'name',p_payload->>'unit',(p_payload->>'purchaseCost')::numeric,(p_payload->>'salePrice')::numeric,(p_payload->>'minimumStock')::numeric,(p_payload->>'active')::boolean,null);
  when 'CREATE_SALE' then

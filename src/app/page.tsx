@@ -285,6 +285,7 @@ export default function Home() {
     current_stock: '',
     stock_reason: ''
   });
+  const [isCustomUnit, setIsCustomUnit] = useState(false);
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [stockForm, setStockForm] = useState({
     productId: '',
@@ -762,7 +763,7 @@ export default function Home() {
     event.preventDefault();
     try {
       const purchaseCost =
-        editingProduct && editingProduct.stock > 0
+        editingProduct && Number(newProduct.purchase_cost) === editingProduct.purchase_cost
           ? editingProduct.purchase_cost
           : amount(newProduct.purchase_cost, 'Buying rate');
       const salePrice = amount(newProduct.sale_price, 'Selling rate');
@@ -804,6 +805,7 @@ export default function Home() {
           : 'Product saved with starting stock.'
       );
       setEditingProduct(null);
+      setIsCustomUnit(false);
       setNewProduct({
         name: '',
         unit: 'Box',
@@ -826,6 +828,7 @@ export default function Home() {
 
   function beginEditProduct(product: Product) {
     setEditingProduct(product);
+    setIsCustomUnit(false);
     setNewProduct({
       name: product.name,
       unit: product.unit,
@@ -2046,6 +2049,7 @@ export default function Home() {
                         className="button secondary compact-btn"
                         onClick={() => {
                           setEditingProduct(null);
+                          setIsCustomUnit(false);
                           setNewProduct({
                             name: '',
                             unit: 'Box',
@@ -2073,20 +2077,54 @@ export default function Home() {
                       />
                     </Field>
                     <Field label="Unit">
-                      <select
-                        value={newProduct.unit}
-                        onChange={(event) => setNewProduct({ ...newProduct, unit: event.target.value })}
-                        required
-                        disabled={Boolean(editingProduct)}
-                      >
-                        {Array.from(new Set([
-                          'Box', 'Crate', 'Packet', 'Piece', 'Carton', 'Bag',
-                          'Dozen', 'Roll', 'Bottle', 'Can', 'Bundle', 'Kg', 'Liter',
-                          ...products.map(product => product.unit), newProduct.unit
-                        ])).filter(Boolean).map(unit => (
-                          <option key={unit} value={unit}>{unit}</option>
-                        ))}
-                      </select>
+                      {isCustomUnit ? (
+                        <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                          <input
+                            type="text"
+                            value={newProduct.unit}
+                            placeholder="e.g. Tin, Drum, Strip"
+                            onChange={(event) => setNewProduct({ ...newProduct, unit: event.target.value })}
+                            required
+                            maxLength={40}
+                            autoFocus
+                          />
+                          <button
+                            type="button"
+                            className="button secondary compact-btn"
+                            style={{ height: '38px', whiteSpace: 'nowrap' }}
+                            onClick={() => {
+                              setIsCustomUnit(false);
+                              if (!newProduct.unit.trim()) {
+                                setNewProduct({ ...newProduct, unit: 'Box' });
+                              }
+                            }}
+                          >
+                            List
+                          </button>
+                        </div>
+                      ) : (
+                        <select
+                          value={newProduct.unit}
+                          onChange={(event) => {
+                            if (event.target.value === '__CUSTOM__') {
+                              setIsCustomUnit(true);
+                              setNewProduct({ ...newProduct, unit: '' });
+                            } else {
+                              setNewProduct({ ...newProduct, unit: event.target.value });
+                            }
+                          }}
+                          required
+                        >
+                          {Array.from(new Set([
+                            'Box', 'Crate', 'Packet', 'Piece', 'Carton', 'Bag',
+                            'Dozen', 'Roll', 'Bottle', 'Can', 'Bundle', 'Kg', 'Liter',
+                            ...products.map(product => product.unit), newProduct.unit
+                          ])).filter(Boolean).map(unit => (
+                            <option key={unit} value={unit}>{unit}</option>
+                          ))}
+                          <option value="__CUSTOM__">+ Custom unit…</option>
+                        </select>
+                      )}
                     </Field>
                     <Field label="Buying rate (Rs.)">
                       <input
@@ -2097,7 +2135,6 @@ export default function Home() {
                         value={newProduct.purchase_cost}
                         onChange={(event) => setNewProduct({ ...newProduct, purchase_cost: event.target.value })}
                         required
-                        disabled={Boolean(editingProduct && editingProduct.stock > 0)}
                       />
                     </Field>
                     <Field label="Selling rate (Rs.)">
